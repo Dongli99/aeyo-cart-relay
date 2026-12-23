@@ -233,6 +233,21 @@ func joinCartHandler(db *sql.DB, hub *Hub) http.HandlerFunc {
 		}
 		defer tx.Rollback()
 
+		// A marked room admits nobody, a member's own re-join included: old invite links sit in logs. The
+		// check is inside the transaction that writes, so no member can be added after the mark. The words
+		// are not "full", "capacity" or "not found", which shipped builds read as other refusals.
+		marked, err := isMarked(tx, body.CartID)
+		if err != nil {
+			log.Printf("joinCart: isMarked: %v", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if marked {
+			tx.Rollback()
+			writeError(w, http.StatusForbidden, "invite closed")
+			return
+		}
+
 		var memberCount int
 		tx.QueryRow(`SELECT COUNT(*) FROM members WHERE cart_id = ?`, body.CartID).Scan(&memberCount)
 
@@ -290,11 +305,11 @@ func joinCartHandler(db *sql.DB, hub *Hub) http.HandlerFunc {
 		// Notify existing connected members of the new joiner via a full state snapshot.
 		// The joiner is not yet connected over WS (they open it after this HTTP call),
 		// so this only reaches already-connected members.
-		// The response is built from the same snapshot (ADR-101 §9), so a joiner and a state cannot differ
-		// in what a row carries.
+		sendState(db, hub, body.CartID, func(*Client) bool { return true })
+
+		// The response is built by the same function as a state (ADR-101 §9), so a joiner and a state cannot
+		// differ in what a row carries.
 		state := buildStateMsg(db, body.CartID)
-		stateB, _ := json.Marshal(state)
-		hub.BroadcastToCart(body.CartID, stateB)
 
 		writeJSON(w, http.StatusOK, map[string]any{
 			"cartID":     body.CartID,
@@ -406,8 +421,7 @@ func leaveCartHandler(db *sql.DB, hub *Hub) http.HandlerFunc {
 		// broadcast because the leaver's row is gone by this point — a snapshot taken
 		// earlier would re-assert the member this call is removing.
 		if transferred {
-			stateB, _ := json.Marshal(buildStateMsg(db, body.CartID))
-			hub.BroadcastToCart(body.CartID, stateB)
+			sendState(db, hub, body.CartID, func(*Client) bool { return true })
 		}
 
 		count, _ := GetMemberCount(db, body.CartID)
@@ -601,8 +615,7 @@ func transferHandler(db *sql.DB, hub *Hub) http.HandlerFunc {
 		// tier change. owner_transferred carries no members, so without this the new owner
 		// keeps the empty tier they held as an ordinary member until some other write
 		// happens to produce a state message.
-		stateB, _ := json.Marshal(buildStateMsg(db, body.CartID))
-		hub.BroadcastToCart(body.CartID, stateB)
+		sendState(db, hub, body.CartID, func(*Client) bool { return true })
 
 		writeJSON(w, http.StatusOK, map[string]any{})
 	}
@@ -649,10 +662,48 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---------------------------------------------------------------------------
-// buildStateMsg — shared state-snapshot helper
+// The state snapshot
 // ---------------------------------------------------------------------------
 
+// Two seams for the tests that need a state held still: betweenReads runs after the mark is read and before
+// the rows are, betweenReadAndQueue after a state is read and before it is queued.
+var (
+	betweenReads        = func() {}
+	betweenReadAndQueue = func() {}
+)
+
+// sendState is the one way a state reaches a connection. Each connection subscribed to cartID that `to`
+// admits is sent the room as its own member is served it. The lock runs from the first read to the last
+// queueing, so a state read earlier is never queued behind one read later.
+func sendState(db *sql.DB, hub *Hub, cartID string, to func(*Client) bool) {
+	hub.stateMu.Lock()
+	defer hub.stateMu.Unlock()
+	state := buildStateMsg(db, cartID)
+	betweenReadAndQueue()
+	hub.broadcastEach(cartID, func(c *Client) []byte {
+		if !to(c) {
+			return nil
+		}
+		b, err := json.Marshal(state.servedTo(c.userID))
+		if err != nil {
+			log.Printf("sendState: %v", err)
+			return nil
+		}
+		return b
+	})
+}
+
+// buildStateMsg reads a room's state once, for everyone it will be served to (servedTo).
+//
+// The mark is read BEFORE the rows. A write that lands between the two is then in a later state; read the
+// other way round, a marked state could lack a write the relay had accepted, and no later state follows it.
 func buildStateMsg(db *sql.DB, cartID string) StateMsg {
+	mark, secrets, err := readMark(db, cartID)
+	if err != nil {
+		log.Printf("buildStateMsg: readMark: %v", err)
+	}
+	betweenReads()
+
 	ownerID, _ := GetOwner(db, cartID)
 	members, _ := GetMembers(db, cartID)
 	items, tombstones, _ := GetCartRows(db, cartID)
@@ -681,15 +732,22 @@ func buildStateMsg(db *sql.DB, cartID string) StateMsg {
 		}
 	}
 
+	minV := minClientVersion
+	if mark != nil {
+		minV = markedMinVersion
+	}
+
 	return StateMsg{
 		Type:       "state",
 		V:          protocolVersion,
-		MinV:       minClientVersion,
+		MinV:       minV,
 		CartID:     cartID,
 		OwnerID:    ownerID,
 		Items:      items,
 		Members:    members,
 		Tombstones: tombstones,
+		Mark:       mark,
+		secrets:    secrets,
 	}
 }
 
@@ -818,7 +876,7 @@ func wsHandler(db *sql.DB, hub *Hub) http.HandlerFunc {
 		})
 		// One state snapshot per subscribed cart.
 		for _, cartID := range accepted {
-			sendJSON(client, buildStateMsg(db, cartID))
+			sendState(db, hub, cartID, func(to *Client) bool { return to == client })
 		}
 
 		go writePump(client)
@@ -901,7 +959,8 @@ func authorizeCartActor(db *sql.DB, w http.ResponseWriter, r *http.Request, want
 
 // authorizeCartOwner is authorizeCartActor plus "and you are the owner of it".
 // The owner check compares the room's `owner_id` against the userID the KEY
-// resolved to — never against one the caller supplied.
+// resolved to — never against one the caller supplied. A marked room closes
+// every owner's door (409), here, once.
 func authorizeCartOwner(db *sql.DB, w http.ResponseWriter, r *http.Request, wantCartID string) (cartID, userID string, ok bool) {
 	cartID, userID, ok = authorizeCartActor(db, w, r, wantCartID)
 	if !ok {
@@ -910,6 +969,9 @@ func authorizeCartOwner(db *sql.DB, w http.ResponseWriter, r *http.Request, want
 	ownerID, err := GetOwner(db, cartID)
 	if err != nil || ownerID != userID {
 		writeError(w, http.StatusForbidden, "not the owner")
+		return "", "", false
+	}
+	if refuseIfMarked(db, w, cartID) {
 		return "", "", false
 	}
 	return cartID, userID, true
@@ -954,6 +1016,9 @@ func historyBackfillHandler(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		cartID, _, ok := authorizeCartActor(db, w, r, r.PathValue("cartID"))
 		if !ok {
+			return
+		}
+		if refuseIfMarked(db, w, cartID) {
 			return
 		}
 

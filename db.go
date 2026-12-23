@@ -128,6 +128,24 @@ CREATE TABLE IF NOT EXISTS ended_memberships (
     rows     TEXT NOT NULL
 );
 
+-- A room that has moved to end-to-end encryption (mark.go). A row here is what freezes the room. Every value
+-- is opaque to the relay. A secret goes with its member row and with its mark.
+CREATE TABLE IF NOT EXISTS marks (
+    cart_id  TEXT PRIMARY KEY,
+    vault_id TEXT NOT NULL,
+    anchor   TEXT NOT NULL,
+    FOREIGN KEY (cart_id) REFERENCES rooms(cart_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS mark_secrets (
+    cart_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    secret  TEXT NOT NULL,
+    PRIMARY KEY (cart_id, user_id),
+    FOREIGN KEY (cart_id, user_id) REFERENCES members(cart_id, user_id) ON DELETE CASCADE,
+    FOREIGN KEY (cart_id) REFERENCES marks(cart_id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_members_cart_id ON members(cart_id);
 -- UNIQUE, not merely an index: sub_key is looked up on its own to resolve a
 -- connection's (cart, user), so a collision would resolve one member's key to
@@ -400,11 +418,12 @@ const retention = 30 * 24 * time.Hour
 func retentionCutoff() float64 { return float64(time.Now().Add(-retention).Unix()) }
 
 // pruneExpired removes tombstones and ended memberships older than the retention window. It runs at startup
-// and hourly.
+// and hourly. A marked room keeps its tombstones: its last state is what a member who updates late moves
+// from, and without them a deleted item would be taken along as that member's own.
 func pruneExpired(db *sql.DB) {
 	cutoff := retentionCutoff()
 	for _, p := range []struct{ what, stmt string }{
-		{"tombstones", `DELETE FROM items WHERE deleted=1 AND deleted_at < ?`},
+		{"tombstones", `DELETE FROM items WHERE deleted=1 AND deleted_at < ? AND cart_id NOT IN (SELECT cart_id FROM marks)`},
 		{"ended memberships", `DELETE FROM ended_memberships WHERE ended_at < ?`},
 	} {
 		res, err := db.Exec(p.stmt, cutoff)
@@ -514,8 +533,10 @@ func CartIDResidue(db *sql.DB, cartID string) (bool, error) {
 		SELECT
 		    (SELECT COUNT(*) FROM members            WHERE cart_id = ?) +
 		    (SELECT COUNT(*) FROM items              WHERE cart_id = ?) +
-		    (SELECT COUNT(*) FROM consumption_events WHERE cart_id = ?)
-	`, cartID, cartID, cartID).Scan(&n)
+		    (SELECT COUNT(*) FROM consumption_events WHERE cart_id = ?) +
+		    (SELECT COUNT(*) FROM marks              WHERE cart_id = ?) +
+		    (SELECT COUNT(*) FROM mark_secrets       WHERE cart_id = ?)
+	`, cartID, cartID, cartID, cartID, cartID).Scan(&n)
 	return n > 0, err
 }
 
@@ -1079,7 +1100,8 @@ type OpOutcome struct {
 // (decideCompletion). A completion that loses LWW is still an act — an uncheck made offline before
 // somebody renamed the item is still that member's uncheck — but its stale content must not ride in on
 // it. The guards bind the whole op: an update to a missing or tombstoned row, and an add older than its
-// tombstone, apply neither part.
+// tombstone, apply neither part. A marked room takes no op (errRoomFrozen), and the check is inside the
+// transaction that writes, so no op can be applied after the mark.
 func ApplyOp(
 	db *sql.DB,
 	cartID string,
@@ -1093,6 +1115,12 @@ func ApplyOp(
 		return OpOutcome{}, err
 	}
 	defer tx.Rollback()
+
+	if marked, err := isMarked(tx, cartID); err != nil {
+		return OpOutcome{}, err
+	} else if marked {
+		return OpOutcome{}, errRoomFrozen
+	}
 
 	lww, err := ApplyLWW(tx, cartID, o, ts, deviceID, userID)
 	if err != nil {

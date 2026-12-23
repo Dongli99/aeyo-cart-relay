@@ -3,6 +3,7 @@ package main
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"log"
 	"strings"
 	"sync"
@@ -50,7 +51,7 @@ const (
 
 	// maxWSMessageBytes caps a single inbound WebSocket frame. The only
 	// legitimate client→server messages are a single-op delta (Task F6 rejects
-	// multi-op), a subscription request, and the tiny session start/end envelopes;
+	// multi-op) and a subscription request;
 	// even a delta carrying long free-text notes/specification is a few KB. 512 KB
 	// leaves ~64× headroom over any real message while bounding a hostile client —
 	// gorilla closes the connection with a 1009 and ReadMessage returns an error
@@ -80,7 +81,7 @@ type Client struct {
 	lastToken time.Time
 }
 
-// Hub manages WebSocket connections and in-memory active-shopping state.
+// Hub manages WebSocket connections.
 //
 // Two indexes, because the two questions are different: `clients` answers "which
 // connections belong to this person" (a person on two devices), and `cartIndex`
@@ -88,6 +89,9 @@ type Client struct {
 // The second is derived from the subscription sets and maintained wherever they
 // change, so a broadcast never walks every connection asking.
 type Hub struct {
+	// stateMu is held from a state's first read to its queueing (sendState).
+	stateMu sync.Mutex
+
 	mu        sync.RWMutex
 	clients   map[string]map[*Client]bool // userID → set of clients
 	cartIndex map[string]map[*Client]bool // cartID → set of subscribed clients
@@ -223,13 +227,14 @@ func (h *Hub) Unregister(c *Client) {
 	h.mu.Unlock()
 }
 
-// broadcastWhere sends msg to every client subscribed to cartID that `to` admits. It is the one fan-out
-// loop; the named broadcasts below only say who hears.
-func (h *Hub) broadcastWhere(cartID string, msg []byte, to func(*Client) bool) {
+// broadcastEach sends every client subscribed to cartID what msgFor returns for it, and nothing when that
+// is nil. It is the one fan-out loop; broadcastWhere and the named broadcasts below only say who hears.
+func (h *Hub) broadcastEach(cartID string, msgFor func(*Client) []byte) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for c := range h.cartIndex[cartID] {
-		if !to(c) {
+		msg := msgFor(c)
+		if msg == nil {
 			continue
 		}
 		select {
@@ -239,6 +244,16 @@ func (h *Hub) broadcastWhere(cartID string, msg []byte, to func(*Client) bool) {
 			log.Printf("hub: dropping message for slow client %s/%s", cartID, c.userID)
 		}
 	}
+}
+
+// broadcastWhere sends msg to every client subscribed to cartID that `to` admits.
+func (h *Hub) broadcastWhere(cartID string, msg []byte, to func(*Client) bool) {
+	h.broadcastEach(cartID, func(c *Client) []byte {
+		if !to(c) {
+			return nil
+		}
+		return msg
+	})
 }
 
 // BroadcastToCart sends msg to every client subscribed to cartID.
@@ -418,7 +433,7 @@ func handleSubscribe(c *Client, h *Hub, db *sql.DB, rawMsg []byte) {
 		Rejected: rejected,
 	})
 	for _, cartID := range added {
-		sendJSON(c, buildStateMsg(db, cartID))
+		sendState(db, h, cartID, func(to *Client) bool { return to == c })
 	}
 }
 
@@ -502,6 +517,11 @@ func handleDelta(c *Client, h *Hub, db *sql.DB, rawMsg []byte) {
 	}
 
 	out, err := ApplyOp(db, cartID, op, msg.Ts, msg.DeviceID, actor)
+	if errors.Is(err, errRoomFrozen) {
+		// "rejected" is the one ack on which a client keeps the change it has not had accepted.
+		sendAck(c, msg.CartID, op.ID, msg.Ts, "rejected", nil)
+		return
+	}
 	if err != nil {
 		log.Printf("handleDelta: ApplyOp error: %v", err)
 		return
@@ -542,10 +562,6 @@ func handleDelta(c *Client, h *Hub, db *sql.DB, rawMsg []byte) {
 	// holds its delta. The cart's state carries the row's ts, which equals each member's item clock, and
 	// that passes the gate — so everyone, the sender included, applies the edit within one round trip.
 	if out.Rescued {
-		stateB, err := json.Marshal(buildStateMsg(db, cartID))
-		if err != nil {
-			return
-		}
-		h.BroadcastToCart(cartID, stateB)
+		sendState(db, h, cartID, func(*Client) bool { return true })
 	}
 }

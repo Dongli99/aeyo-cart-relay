@@ -64,8 +64,8 @@ those keys; nothing about who you are is taken on your word, except at a re-join
 
 The same key authenticates **every cart-scoped request**, not only the socket
 ([`handlers.go`](handlers.go), `authorizeCartActor`): leaving a cart, revoking a member,
-transferring ownership, reading or rotating the invite secret, and the two consumption-reservoir
-endpoints behind cadence learning. One credential per membership, not one per surface — and the
+transferring ownership, reading or rotating the invite secret, leaving a mark (below), and the two
+consumption-reservoir endpoints behind cadence learning. One credential per membership, not one per surface — and the
 cart a request acts on is taken from the key rather than from the URL or the body, so a valid key
 cannot reach a cart it was not minted for.
 
@@ -85,9 +85,10 @@ returns it, since a re-mint would lock out their other devices. So anyone holdin
 current invite secret can name an existing member, the owner included, and receive that member's
 key for that cart. With it they can act as that member there: take the cart's ownership, remove
 members, or read or rotate the secret. It stays inside that one cart, since keys are minted per
-membership, and it needs the current secret, which only someone invited holds. The fix makes a
-re-join prove itself with the member's own key. That waits for an app release that sends it,
-because today's app re-joins a cart it already holds without one.
+membership, and it needs the current secret, which only someone invited holds. It closes one cart
+at a time: a marked cart (below) refuses every join. We chose not to make a re-join prove itself
+with the member's own key before then, because that also refuses honest people: someone whose first
+join's answer was lost, or a second device that does not hold the key yet.
 
 **Create lets the caller propose the room's id, and that is worth stating in full**, because it is
 the one place the exemption above was re-examined rather than inherited. A cart's id is immutable
@@ -163,7 +164,8 @@ The parts that matter for privacy, with somewhere to check each:
   the same item at the same timestamp. This is disclosed in Aeyo's privacy policy.
 - **Deleted items are kept as tombstones for 30 days**, then removed
   ([`db.go`](db.go), `pruneExpired`). Tombstones exist so a delete propagates to a
-  device that was offline; a device gone longer than 30 days can miss one.
+  device that was offline; a device gone longer than 30 days can miss one. A marked cart, below,
+  keeps its tombstones longer.
 - **Each item row records which life of the item it is.** When an add creates a row, or
   brings back a deleted one, the server mints a random marker for it and keeps, beside it, 16
   bytes the adding device chose. Both ride every message that carries the row, and a delete may
@@ -174,7 +176,7 @@ The parts that matter for privacy, with somewhere to check each:
   of the add that created or brought back the row, and `deleted_by` the account of the delete
   that removed it. Each is the account the connection's key proved, or `system` for an op that
   opts out, never a value from the message body. Both ride wherever the row rides and stay on a
-  tombstone for its 30 days; a row from before they existed carries neither. Every member of the
+  tombstone for as long as it is kept; a row from before they existed carries neither. Every member of the
   cart can read them, as they can `attributedTo`. A join's response carries the cart's
   tombstones as well as its live items.
 - **When someone leaves a cart or is removed from it, the cart's items as they stood at that
@@ -184,6 +186,16 @@ The parts that matter for privacy, with somewhere to check each:
   devices, under the key their membership held, and it outlives the cart itself: if the last
   member leaves, the cart is deleted and this copy is not. Nobody else can read it, and it is a
   copy of nothing they could not already see while they were a member.
+- **When a cart moves to end-to-end encryption, this server keeps its forwarding note.** The first
+  member whose app can do it opens an encrypted copy of the cart on another Aeyo service, and leaves
+  a *mark* here: that copy's random id, a value by which a device checks it opened the right one,
+  and a one-use invite for each other member. Each invite is sent only to the member it is for,
+  under their own key ([`mark.go`](mark.go)). **The invites are stored in the clear, so whoever runs
+  this server could use one,** or read the encrypted cart with it, until its member has used it or
+  it ends.
+- **A marked cart is frozen here.** It takes no change and no new member, and its last state,
+  deleted items' tombstones included, is kept until this server is retired, so a member who updates
+  late can still move. Anyone can still leave it.
 - **A capped log of check-off timestamps** is kept per cart and item lineage, so a member who
   joins later can warm-start their cadence learning instead of starting blind. It is capped
   at 20 rows and holds timestamps only — no prices, no locations, no receipts.
@@ -205,13 +217,15 @@ The parts that matter for privacy, with somewhere to check each:
 main.go        routes, startup, the hourly prune of tombstones and ended memberships
 handlers.go    HTTP endpoints — cart create/join/leave/revoke/transfer, invite, history;
                the WebSocket handshake and its subscription check
+mark.go        the mark a moved cart leaves, what each member is served of it, and its endpoint
 hub.go         WebSocket fan-out to the members of a cart, and the per-connection message budget
 db.go          schema, migrations, last-write-wins merge, the consumption reservoir
 types.go       the wire format — JSON field names as the client sends them
 ratelimit.go   per-IP token bucket on the unauthenticated entry points
 ```
 
-Tests sit beside the files they cover (`db_test.go`, `handlers_test.go`, `hub_test.go`, `ratelimit_test.go`).
+Tests sit beside the files they cover (`db_test.go`, `handlers_test.go`, `hub_test.go`, `mark_test.go`,
+`ratelimit_test.go`).
 The merge semantics in `db.go` are the interesting part: concurrent edits from several
 phones, resolved last-write-wins per field, with rules about what may and may not resurrect
 a deleted row. Each field of an item's content keeps its own clock, so an older edit to one

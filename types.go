@@ -17,26 +17,42 @@ import (
 // to 2 on 1.8.21's release day (R-585), so a pre-1.8.21 build stops syncing
 // shared carts.
 //
-// The server speaks 2, 3 and 4 at once (ADR-101 §8): 3 and 4 only add keys a
-// v2 build ignores. The one place it reads a client's v is the delta fan-out:
+// The server speaks 2 to 5 at once (ADR-101 §8): 3, 4 and 5 only add keys a
+// v2 build ignores. The one exception is a marked room (mark.go), whose state
+// alone carries markedMinVersion: a client below it cannot follow the cart to
+// where it went, so it stops. The one place the server reads a client's v is
+// the delta fan-out:
 // a connection whose subscription declares ownDeviceFanOut or later also hears
 // its own account's other connections (ADR-101 §6).
 const (
-	protocolVersion  = 4 // the highest protocol version this server speaks
+	protocolVersion  = 5 // the highest protocol version this server speaks
 	minClientVersion = 2 // lowest client protocol version the server serves
+	markedMinVersion = 5 // the minV of a marked room's state
 	ownDeviceFanOut  = 4 // the version from which a connection hears its own account's deltas
 )
 
-// StateMsg is sent by the server to the client immediately after WebSocket connect.
+// StateMsg is a room's whole state: sent to a connection when it subscribes to the cart and after changes
+// that call for a fresh snapshot, and the answer to a mark.
 type StateMsg struct {
 	Type       string         `json:"type"` // "state"
 	V          int            `json:"v"`    // = protocolVersion
-	MinV       int            `json:"minV"` // = minClientVersion; a client below this refuses to sync
+	MinV       int            `json:"minV"` // = minClientVersion, or markedMinVersion in a marked room; a client below this refuses to sync
 	CartID     string         `json:"cartID"`
 	OwnerID    string         `json:"ownerID"`
 	Items      []ItemRow      `json:"items"`
 	Members    []MemberInfo   `json:"members"`
 	Tombstones []TombstoneRow `json:"tombstones"` // ADR-038: soft-deleted rows, so the client deletes on explicit tombstone rather than absence
+	Mark       *Mark          `json:"mark,omitempty"`
+
+	secrets map[string]string // userID → secret; servedTo puts one member's own into Mark
+}
+
+// Mark says where a cart moved, as one member is served it (mark.go). All three values are opaque to the
+// relay. Secret is that member's own invite secret, and absent when the mark holds none for them.
+type Mark struct {
+	VaultID string `json:"vaultID"`
+	Anchor  string `json:"anchor"`
+	Secret  string `json:"secret,omitempty"`
 }
 
 // AckMsg acknowledges a processed delta back to the originating connection only

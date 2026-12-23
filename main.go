@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"log"
 	"net/http"
 	"os"
@@ -41,8 +42,14 @@ func main() {
 		}
 	}()
 
-	hub := NewHub()
+	log.Printf("aeyo-cart-relay listening on :8080 (db: %s)", dbPath)
+	if err := http.ListenAndServe(":8080", newMux(db, NewHub())); err != nil {
+		log.Fatalf("ListenAndServe: %v", err)
+	}
+}
 
+// newMux is every route the relay serves.
+func newMux(db *sql.DB, hub *Hub) *http.ServeMux {
 	// Per-IP flood guard on the unauthenticated entry points (create/join):
 	// burst of 15, refilling 1/sec. Generous for a human tapping share/join and
 	// reconnect retries, tight enough to blunt scripted hammering.
@@ -56,6 +63,7 @@ func main() {
 	mux.HandleFunc("POST /api/cart/revoke", revokeHandler(db, hub))
 	mux.HandleFunc("POST /api/cart/{cartID}/invite", inviteHandler(db, hub))
 	mux.HandleFunc("POST /api/cart/transfer", transferHandler(db, hub))
+	mux.HandleFunc("POST /api/cart/{cartID}/mark", markHandler(db, hub))
 	mux.HandleFunc("POST /api/user/tier", updateTierHandler(db))
 	mux.HandleFunc("GET /api/cart/{cartID}/history", historyReadHandler(db))
 	mux.HandleFunc("POST /api/cart/{cartID}/history/backfill", historyBackfillHandler(db))
@@ -63,9 +71,5 @@ func main() {
 	// One socket per person, not per cart: the carts it carries are named in its
 	// first message, so there is nothing to put in the path.
 	mux.HandleFunc("GET /ws", wsHandler(db, hub))
-
-	log.Printf("aeyo-cart-relay listening on :8080 (db: %s)", dbPath)
-	if err := http.ListenAndServe(":8080", mux); err != nil {
-		log.Fatalf("ListenAndServe: %v", err)
-	}
+	return mux
 }
