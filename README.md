@@ -7,6 +7,12 @@ Go · SQLite · WebSockets. One binary, no external services.
 This server exists for exactly one feature: sharing a cart with other people. If you never
 share a cart, your device never talks to this code.
 
+**New carts are not kept here.** Since Aeyo 1.10.0 (December 2026) a shared cart is end-to-end
+encrypted and goes through another service, whose protocol is
+[public as well](https://github.com/Dongli99/aeyo-vault-protocol). This server keeps the carts shared
+from an older version: the ones nobody has moved yet, and the old copy of each one that has. It will
+be retired.
+
 ---
 
 ## Why this is published
@@ -239,7 +245,8 @@ last-write-wins.
 the device that sent it, which gets an acknowledgement carrying the row as it now stands. It
 reaches the sender's *own* other devices only when they ask for it, by declaring protocol 4
 when they connect ([`hub.go`](hub.go), `BroadcastDelta`). Below that, a person's own devices
-already share their data through iCloud, and a second copy from here would arrive twice.
+already share their data another way (iCloud, or Aeyo's vault since 1.9.0), and a second copy from
+here would arrive twice.
 
 **Comments reference internal documents** — `ADR-039`, `TDD §3.3`, and similar. Those are
 Aeyo's decision records and are not published. They are left in place because this is a
